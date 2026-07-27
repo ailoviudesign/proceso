@@ -9,16 +9,16 @@
     <!-- Google Fonts para tipografía editorial limpia -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght=300;400;500;600;700;800&family=Playfair+Display:ital,wght=0,600;0,700;1,400&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Nunito:ital,wght@0,300;0,400;0,500;0,600;0,700;0,800;1,400;1,600&display=swap" rel="stylesheet">
     <!-- Lucide Icons para componentes visuales -->
     <script src="https://unpkg.com/lucide@latest"></script>
     <style>
         body {
-            font-family: 'Inter', sans-serif;
+            font-family: 'Nunito', sans-serif;
             background-color: #f8fafc; /* Fondo slate ultra limpio */
         }
         .serif-title {
-            font-family: 'Playfair Display', serif;
+            font-family: 'Nunito', sans-serif;
         }
         /* Personalización de barra de desplazamiento para la vista horizontal */
         .custom-scrollbar::-webkit-scrollbar {
@@ -94,6 +94,18 @@
             <div class="mt-4">
                 <input type="text" id="rename-modal-input" class="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs bg-slate-50 focus:outline-none focus:ring-2 focus:ring-[#028090] focus:bg-white transition-all font-semibold">
             </div>
+
+            <div class="grid grid-cols-2 gap-3 mt-4">
+                <div>
+                    <label class="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">Fecha de inicio:</label>
+                    <input type="date" id="rename-modal-start-date" class="w-full px-2.5 py-2 border border-slate-200 rounded-lg text-xs bg-slate-50 focus:outline-none focus:ring-2 focus:ring-[#028090] focus:bg-white transition-all">
+                </div>
+                <div>
+                    <label class="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">Fecha de fin:</label>
+                    <input type="date" id="rename-modal-end-date" class="w-full px-2.5 py-2 border border-slate-200 rounded-lg text-xs bg-slate-50 focus:outline-none focus:ring-2 focus:ring-[#028090] focus:bg-white transition-all">
+                </div>
+            </div>
+            <p class="text-[10px] text-slate-400 mt-1.5">Dejá la fecha de fin vacía si el proyecto sigue en curso.</p>
 
             <div class="flex gap-3 mt-6">
                 <button id="rename-modal-cancel" class="flex-1 px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-lg transition-colors">
@@ -795,14 +807,18 @@
             };
         }
 
-        // Modal para Renombrar Proyectos (Previene bloqueos de prompts nativos en Sandbox)
-        function askRenameProject(projectId, currentName, onConfirm) {
+        // Modal para Renombrar Proyectos y editar sus fechas (Previene bloqueos de prompts nativos en Sandbox)
+        function askRenameProject(projectId, currentName, currentStartTs, currentEndTs, onConfirm) {
             const modal = document.getElementById('rename-project-modal');
             const inputEl = document.getElementById('rename-modal-input');
+            const startInputEl = document.getElementById('rename-modal-start-date');
+            const endInputEl = document.getElementById('rename-modal-end-date');
             const cancelBtn = document.getElementById('rename-modal-cancel');
             const actionBtn = document.getElementById('rename-modal-action');
 
             inputEl.value = currentName;
+            startInputEl.value = tsToDateInputValue(currentStartTs);
+            endInputEl.value = tsToDateInputValue(currentEndTs);
             modal.classList.remove('hidden');
             setTimeout(() => inputEl.focus(), 150);
 
@@ -814,9 +830,14 @@
             
             const handleRename = () => {
                 const newName = inputEl.value.trim();
-                if (newName && newName !== currentName) {
-                    onConfirm(newName);
+                if (!newName) {
+                    closeModal();
+                    return;
                 }
+                const newStartTs = dateInputValueToTs(startInputEl.value) ?? currentStartTs;
+                const newEndTs = dateInputValueToTs(endInputEl.value);
+
+                onConfirm(newName, newStartTs, newEndTs);
                 closeModal();
             };
 
@@ -954,6 +975,7 @@
                         name: data.name || "Sin nombre",
                         createdAt: data.createdAt || Date.now(),
                         updatedAt: data.updatedAt || Date.now(),
+                        completedAt: data.completedAt || null,
                         steps: data.stepsJson ? JSON.parse(data.stepsJson) : null,
                         tasksState: data.tasksStateJson ? JSON.parse(data.tasksStateJson) : null
                     };
@@ -997,6 +1019,23 @@
 
             activeProject.updatedAt = Date.now();
 
+            // Detectar finalización total del proyecto para congelar el contador de días
+            let totalTasksCount = 0;
+            let completedTasksCount = 0;
+            activeProject.steps.forEach(step => {
+                totalTasksCount += step.tasks.length;
+                completedTasksCount += step.tasks.filter(t => t.checked).length;
+            });
+            const isNowFinished = totalTasksCount > 0 && completedTasksCount === totalTasksCount;
+
+            if (isNowFinished) {
+                if (!activeProject.completedAt) {
+                    activeProject.completedAt = Date.now();
+                }
+            } else {
+                activeProject.completedAt = null;
+            }
+
             if (isCloudMode && currentUser && db) {
                 window.updateCloudIndicator('syncing');
                 try {
@@ -1004,6 +1043,7 @@
                     await setDoc(projectDocRef, {
                         name: activeProject.name,
                         updatedAt: activeProject.updatedAt,
+                        completedAt: activeProject.completedAt,
                         stepsJson: JSON.stringify(activeProject.steps)
                     }, { merge: true });
                     window.updateCloudIndicator('synced');
@@ -1123,6 +1163,47 @@
             }
         };
 
+        // Calcula hace cuántos días fue creado un proyecto (Día 1 = día de creación).
+        // Si se pasa un endTime (ej. fecha de finalización), el conteo queda congelado ahí.
+        function getProjectDayCount(createdAt, endTime) {
+            if (!createdAt) return 1;
+            const msPerDay = 24 * 60 * 60 * 1000;
+            const end = endTime || Date.now();
+            const diff = end - createdAt;
+            return Math.max(1, Math.floor(diff / msPerDay) + 1);
+        }
+
+        // Convierte un timestamp a formato YYYY-MM-DD para inputs type="date" (en hora local)
+        function tsToDateInputValue(ts) {
+            if (!ts) return '';
+            const d = new Date(ts);
+            const localDate = new Date(d.getTime() - d.getTimezoneOffset() * 60000);
+            return localDate.toISOString().slice(0, 10);
+        }
+
+        // Convierte un valor de input type="date" (YYYY-MM-DD) a timestamp en hora local
+        function dateInputValueToTs(value) {
+            if (!value) return null;
+            const [y, m, d] = value.split('-').map(Number);
+            return new Date(y, m - 1, d).getTime();
+        }
+
+        // Ordena la lista para mostrar: proyectos en curso (A-Z) arriba, finalizados (más nuevos primero) abajo
+        function sortProjectsForDisplay(list) {
+            const inProgress = [];
+            const finished = [];
+            list.forEach(p => {
+                if (p.completedAt) {
+                    finished.push(p);
+                } else {
+                    inProgress.push(p);
+                }
+            });
+            inProgress.sort((a, b) => a.name.localeCompare(b.name, 'es', { sensitivity: 'base' }));
+            finished.sort((a, b) => (b.completedAt || 0) - (a.completedAt || 0));
+            return [...inProgress, ...finished];
+        }
+
         function renderProjectsList() {
             projectsListEl.innerHTML = "";
 
@@ -1137,7 +1218,9 @@
                 return;
             }
 
-            projects.forEach(p => {
+            const displayProjects = sortProjectsForDisplay(projects);
+
+            displayProjects.forEach(p => {
                 const isActive = activeProject && activeProject.id === p.id;
                 
                 // Calcular progreso dinámico real de las subtareas
@@ -1148,6 +1231,8 @@
                     completedTasks += step.tasks.filter(t => t.checked).length;
                 });
                 const pct = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
+                const isFinished = !!p.completedAt;
+                const dayCount = getProjectDayCount(p.createdAt, isFinished ? p.completedAt : null);
 
                 const item = document.createElement('div');
                 item.onclick = () => selectProject(p.id);
@@ -1155,9 +1240,18 @@
                 
                 const escapedName = p.name.replace(/'/g, "\\'").replace(/"/g, '&quot;');
 
+                const dayLine = isFinished
+                    ? `<p class="text-[9px] font-extrabold ${isActive ? 'text-emerald-100' : 'text-emerald-600'} uppercase tracking-wider mt-0.5 flex items-center gap-1">
+                            <i data-lucide="badge-check" class="w-2.5 h-2.5"></i> Finalizado · ${dayCount} día${dayCount === 1 ? '' : 's'}
+                       </p>`
+                    : `<p class="text-[9px] font-bold ${isActive ? 'text-teal-100' : 'text-slate-400'} uppercase tracking-wider mt-0.5 flex items-center gap-1">
+                            <i data-lucide="calendar-days" class="w-2.5 h-2.5"></i> Día ${dayCount}
+                       </p>`;
+
                 item.innerHTML = `
                     <div class="min-w-0 flex-1 pr-2">
                         <p class="text-xs font-bold truncate ${isActive ? 'text-white' : 'text-slate-800'}">${p.name}</p>
+                        ${dayLine}
                         <div class="flex items-center gap-2 mt-1">
                             <span class="text-[9px] font-bold ${isActive ? 'text-teal-100' : 'text-slate-400'} uppercase">Progreso: ${pct}%</span>
                         </div>
@@ -1180,6 +1274,24 @@
             });
             if (window.lucide) window.lucide.createIcons();
         }
+
+        // Alterna un paso entre completado al 100% y reiniciado a 0%
+        window.completeStepFully = async (stepId) => {
+            if (!activeProject) return;
+            const step = activeProject.steps.find(s => s.id === stepId);
+            if (!step || step.tasks.length === 0) return;
+
+            const isFullyDone = step.tasks.every(t => t.checked);
+            step.tasks.forEach(t => t.checked = !isFullyDone);
+
+            renderStepSelectors();
+            if (activeStepId === stepId) {
+                selectStep(stepId);
+            }
+            updateChecklistProgressUI();
+            await saveActiveProjectState();
+            showToast(isFullyDone ? `Paso "${step.title}" reiniciado a 0%` : `Paso "${step.title}" completado al 100%`, isFullyDone ? "info" : "success");
+        };
 
         // Marcar/Desmarcar estado de tareas
         window.toggleTask = async (stepId, taskId, isChecked) => {
@@ -1252,6 +1364,9 @@
                     </div>
                     <div class="flex items-center gap-1.5 shrink-0">
                         <span class="text-[9px] font-extrabold text-slate-500">${pct}%</span>
+                        <button onclick="event.stopPropagation(); completeStepFully(${step.id})" class="shrink-0 p-1 rounded-md transition-colors ${pct === 100 ? 'text-emerald-600' : 'text-slate-300 hover:text-emerald-600 hover:bg-emerald-50'}" title="${pct === 100 ? 'Reiniciar este paso a 0%' : 'Completar este paso al 100%'}">
+                            <i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i>
+                        </button>
                         <div class="w-1.5 h-1.5 rounded-full ${pct === 100 ? 'bg-emerald-500' : pct > 0 ? 'bg-amber-500' : 'bg-slate-200'}"></div>
                     </div>
                 `;
@@ -1721,20 +1836,26 @@
             window.openRenameProjectModal(activeProject.id, activeProject.name);
         };
 
-        // Disparar modal de cambio de nombre
+        // Disparar modal de cambio de nombre y fechas
         window.openRenameProjectModal = (projectId, currentName, event) => {
             if (event) event.stopPropagation();
 
-            askRenameProject(projectId, currentName, async (newName) => {
+            const projectRef = projects.find(p => p.id === projectId) || (activeProject && activeProject.id === projectId ? activeProject : null);
+            const currentStartTs = projectRef ? projectRef.createdAt : Date.now();
+            const currentEndTs = projectRef ? projectRef.completedAt : null;
+
+            askRenameProject(projectId, currentName, currentStartTs, currentEndTs, async (newName, newStartTs, newEndTs) => {
                 if (isCloudMode && currentUser && db) {
                     window.updateCloudIndicator('syncing');
                     try {
                         const projectDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'projects', projectId);
                         await setDoc(projectDocRef, {
                             name: newName,
+                            createdAt: newStartTs,
+                            completedAt: newEndTs,
                             updatedAt: Date.now()
                         }, { merge: true });
-                        showToast(`Proyecto renombrado a "${newName}"`, "success");
+                        showToast(`Proyecto "${newName}" actualizado`, "success");
                     } catch (err) {
                         console.error("Error renombrando en la nube:", err);
                         showToast("Fallo al guardar el cambio en la nube.", "error");
@@ -1744,16 +1865,20 @@
                     const idx = projects.findIndex(p => p.id === projectId);
                     if (idx !== -1) {
                         projects[idx].name = newName;
+                        projects[idx].createdAt = newStartTs;
+                        projects[idx].completedAt = newEndTs;
                         projects[idx].updatedAt = Date.now();
                         saveLocalProjects(projects);
                         
                         if (activeProject && activeProject.id === projectId) {
                             activeProject.name = newName;
+                            activeProject.createdAt = newStartTs;
+                            activeProject.completedAt = newEndTs;
                             activeProjectNameEl.innerText = newName;
                         }
 
                         renderProjectsList();
-                        showToast(`Proyecto renombrado a "${newName}" localmente`, "success");
+                        showToast(`Proyecto "${newName}" actualizado localmente`, "success");
                     }
                 }
             });
